@@ -39,7 +39,58 @@ LRUKReplacer::LRUKReplacer(size_t num_frames, size_t k) : replacer_size_(num_fra
  *
  * @return the frame ID if a frame is successfully evicted, or `std::nullopt` if no frames can be evicted.
  */
-auto LRUKReplacer::Evict() -> std::optional<frame_id_t> { return std::nullopt; }
+auto LRUKReplacer::Evict() -> std::optional<frame_id_t> {
+  std::lock_guard<std::mutex> lock(latch_);
+  
+  frame_id_t victim_frame = -1;
+  size_t max_backward_k_distance = 0;
+  size_t oldest_timestamp = std::numeric_limits<size_t>::max();
+  
+  // Find the frame with the largest backward k-distance
+  for (auto& [frame_id, node] : node_store_) {
+    if (!node.is_evictable_) {
+      continue; // Skip non-evictable frames
+    }
+    
+    size_t backward_k_distance;
+    size_t frame_oldest_timestamp;
+    
+    if (node.history_.size() < k_) {
+      // Frame has fewer than k accesses, backward k-distance is +inf
+      backward_k_distance = std::numeric_limits<size_t>::max();
+      frame_oldest_timestamp = node.history_.front(); // Oldest timestamp
+    } else {
+      // Frame has k or more accesses, calculate backward k-distance
+      backward_k_distance = current_timestamp_ - node.history_.front();
+      frame_oldest_timestamp = node.history_.front();
+    }
+    
+    // Choose the frame with the largest backward k-distance
+    if (backward_k_distance > max_backward_k_distance) {
+      max_backward_k_distance = backward_k_distance;
+      victim_frame = frame_id;
+      oldest_timestamp = frame_oldest_timestamp;
+    } else if (backward_k_distance == max_backward_k_distance && 
+               backward_k_distance == std::numeric_limits<size_t>::max()) {
+      // Multiple frames have +inf backward k-distance, choose the one with oldest timestamp
+      if (frame_oldest_timestamp < oldest_timestamp) {
+        victim_frame = frame_id;
+        oldest_timestamp = frame_oldest_timestamp;
+      }
+    }
+  }
+  
+  // If no evictable frame found, return nullopt
+  if (victim_frame == -1) {
+    return std::nullopt;
+  }
+  
+  // Remove the victim frame and decrement size
+  node_store_.erase(victim_frame);
+  curr_size_--;
+  
+  return victim_frame;
+}
 
 /**
  * TODO(P1): Add implementation
@@ -54,7 +105,37 @@ auto LRUKReplacer::Evict() -> std::optional<frame_id_t> { return std::nullopt; }
  * @param access_type type of access that was received. This parameter is only needed for
  * leaderboard tests.
  */
-void LRUKReplacer::RecordAccess(frame_id_t frame_id, [[maybe_unused]] AccessType access_type) {}
+void LRUKReplacer::RecordAccess(frame_id_t frame_id, [[maybe_unused]] AccessType access_type) {
+  std::lock_guard<std::mutex> lock(latch_);
+  
+  // Validate frame_id
+  if (frame_id >= static_cast<frame_id_t>(replacer_size_)) {
+    throw std::invalid_argument("Invalid frame_id");
+  }
+  
+  // Increment current timestamp
+  current_timestamp_++;
+  
+  // Create or update the node
+  if (node_store_.find(frame_id) == node_store_.end()) {
+    // Create new node
+    LRUKNode node;
+    node.history_.push_back(current_timestamp_);
+    node.k_ = k_;
+    node.fid_ = frame_id;
+    node.is_evictable_ = false;
+    node_store_[frame_id] = node;
+  } else {
+    // Update existing node
+    LRUKNode& node = node_store_[frame_id];
+    node.history_.push_back(current_timestamp_);
+    
+    // Keep only the last k timestamps
+    if (node.history_.size() > k_) {
+      node.history_.pop_front();
+    }
+  }
+}
 
 /**
  * TODO(P1): Add implementation
@@ -73,7 +154,38 @@ void LRUKReplacer::RecordAccess(frame_id_t frame_id, [[maybe_unused]] AccessType
  * @param frame_id id of frame whose 'evictable' status will be modified
  * @param set_evictable whether the given frame is evictable or not
  */
-void LRUKReplacer::SetEvictable(frame_id_t frame_id, bool set_evictable) {}
+void LRUKReplacer::SetEvictable(frame_id_t frame_id, bool set_evictable) {
+  std::lock_guard<std::mutex> lock(latch_);
+  
+  // Validate frame_id
+  if (frame_id >= static_cast<frame_id_t>(replacer_size_)) {
+    throw std::invalid_argument("Invalid frame_id");
+  }
+  
+  // Check if frame exists in node_store_
+  auto it = node_store_.find(frame_id);
+  if (it == node_store_.end()) {
+    return; // Frame not found, terminate without modifying anything
+  }
+  
+  LRUKNode& node = it->second;
+  
+  // If the evictable status is not changing, do nothing
+  if (node.is_evictable_ == set_evictable) {
+    return;
+  }
+  
+  // Update evictable status and adjust size
+  if (set_evictable) {
+    // Setting to evictable: increment size
+    node.is_evictable_ = true;
+    curr_size_++;
+  } else {
+    // Setting to non-evictable: decrement size
+    node.is_evictable_ = false;
+    curr_size_--;
+  }
+}
 
 /**
  * TODO(P1): Add implementation
@@ -92,7 +204,26 @@ void LRUKReplacer::SetEvictable(frame_id_t frame_id, bool set_evictable) {}
  *
  * @param frame_id id of frame to be removed
  */
-void LRUKReplacer::Remove(frame_id_t frame_id) {}
+void LRUKReplacer::Remove(frame_id_t frame_id) {
+  std::lock_guard<std::mutex> lock(latch_);
+  
+  // Check if frame exists in node_store_
+  auto it = node_store_.find(frame_id);
+  if (it == node_store_.end()) {
+    return; // Frame not found, directly return
+  }
+  
+  LRUKNode& node = it->second;
+  
+  // If frame is not evictable, throw exception
+  if (!node.is_evictable_) {
+    throw std::invalid_argument("Cannot remove non-evictable frame");
+  }
+  
+  // Remove the frame and decrement size
+  node_store_.erase(it);
+  curr_size_--;
+}
 
 /**
  * TODO(P1): Add implementation
@@ -101,6 +232,9 @@ void LRUKReplacer::Remove(frame_id_t frame_id) {}
  *
  * @return size_t
  */
-auto LRUKReplacer::Size() -> size_t { return 0; }
+auto LRUKReplacer::Size() -> size_t { 
+  std::lock_guard<std::mutex> lock(latch_);
+  return curr_size_; 
+}
 
 }  // namespace bustub
